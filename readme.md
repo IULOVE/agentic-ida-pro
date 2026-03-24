@@ -33,7 +33,7 @@
 - 强制验证闭环：结构体创建后必须类型应用并重反编译
 - 任务板原生支持：`todo/in_progress/blocked/done` 可追踪
 - 会话可观测性：SQLite 持久化 turn/message/tool/event
-- 运行验收报告：自动生成 before/after 结构体 diff 与 acceptance summary
+- 证据驱动评测：自动沉淀 `run_trace.md` / `evidence.md` / `verdict.md`
 
 ---
 
@@ -164,16 +164,20 @@ IDB / Hex-Rays / IDA APIs
 │   │   ├── reverse_expert.py          # 主分析流程
 │   │   ├── logs.py                    # 日志服务
 │   │   └── observability_api.py       # 可观测性 API
-│   ├── skills/                    # 技能定义
+│   ├── skills/                    # 系统知识类技能（运行时加载）
 │   │   ├── struct_recovery/           # 结构体恢复技能
 │   │   ├── function_analysis/         # 函数分析技能
 │   │   └── string_decrypt/            # 字符串解密技能
-│   └── STRUCTURE.md               # 详细的源码结构说明文档
 ├── frontend/observability/        # 可观测性前端 (Vue)
 │   ├── src/
 │   │   ├── components/                # Vue 组件
 │   │   └── ...
 │   └── package.json
+├── dev_skills/                    # 开发调试类技能（Claude/Codex 共享 skill 源）
+│   ├── run-full-system-eval/          # 整系统评测编排
+│   ├── live-trace-triage/             # 运行中排障
+│   ├── judge-reverse-quality/         # 评判恢复质量
+│   └── author-regression-case/        # 沉淀回归 case
 ├── logs/                          # 会话日志、报告产物
 │   ├── agent_reports/                 # Agent 分析报告
 │   └── agent_sessions/                # 会话可观测性数据库
@@ -186,8 +190,6 @@ IDB / Hex-Rays / IDA APIs
 - **runtime/** - 运行时核心、各种管理器和上下文处理
 - **core/** - 数据模型、工具定义、通用工具和基础设施
 - **clients/** - 与外部服务交互的客户端（IDA、未来可能的其他服务）
-
-详细的模块导入规范和设计原则请参考 `src/STRUCTURE.md`。
 
 ---
 
@@ -247,6 +249,8 @@ PYTHONPATH=src .venv/bin/python reverse_agent.py \
 
 该入口会：
 
+- 同步 fresh restart 并拉起 observability stack（前端 `5173` / 后端 `8765`）
+- 等待 observability API/UI 健康；可自动打开 UI，失败时会打印 `http://127.0.0.1:5173`
 - 子进程启动 `ida_service.daemon`
 - 调用 `/db/open` 打开目标二进制或 IDB
 - 启动并等待 `reverse_expert.py`
@@ -275,6 +279,7 @@ PYTHONPATH=src .venv/bin/python reverse_agent.py \
 
 - 建议统一使用 `--input-path`，当该路径是目录时自动进入批量模式
 - `--input-dir` 仍可用，但仅作为 `--input-path` 的兼容别名
+- 批量模式下 observability 只在父流程启动一次，worker 子进程不会重复重启 UI
 - 批量模式下端口为动态分配（从 `--ida-port` 起寻找可用端口），避免并发冲突
 - 建议端口区间预留充足，避免与本机其他服务冲突
 
@@ -346,8 +351,13 @@ PYTHONPATH=src .venv/bin/python reverse_agent.py \
   2. 攻击面识别（搜索外部接口）
   3. 优先级排序（基于调用频率、字符串、导入符号）
   4. 深度分析（spawn subagent 批量摘要）
-  5. 综合输出（`submit_reverse_analysis_output`）
+  5. 综合阶段（`expand_call_path` 收敛关键调用链与模块关系）
+  6. 提交阶段（`submit_reverse_analysis_output`）
 - **完成标准**：函数列表摘要、攻击面列表、外部交互文档、不超过 20 个关键函数详细摘要
+- **提交纪律**：
+  - 进入综合阶段后，目标是整理已有证据并完成最终提交，不再为次要补证无限扩张搜索面
+  - 如果任务板只剩综合/提交任务，或连续一轮没有新增关键证据，应优先提交阶段性最终结果
+  - 允许带着明确缺口说明提交，不要求“完全覆盖后再 submit”
 - **适用场景**：初次接触未知二进制、快速功能定位、全局威胁评估
 
 #### Profile 架构统一说明
@@ -379,9 +389,9 @@ bash src/entrypoints/run_ida_service.sh
 职责：
 
 - 执行完整 Agent 循环
-- 运行前备份 IDB（`/db/backup`）
-- 运行前后抓取结构体快照并做 diff
-- 输出 acceptance 报告与结构体定义产物
+- 汇总运行证据并输出 `run_trace.md`、`evidence.md`
+- 在评测模式下接收 case 级上下文并注入主请求
+- 输出 profile 对应的最终文本结果与报告产物
 
 关键参数：
 
@@ -392,6 +402,9 @@ bash src/entrypoints/run_ida_service.sh
 - `--agent-core`：兼容参数，当前统一走通用 runtime
 - `--idapython-kb-dir`：IDAPython 自修复知识库（可选）
 - `--report-dir`：报告目录（默认 `logs/agent_reports`）
+- `--case-id`：评测 case 标识（可选）
+- `--case-spec-path`：评测 case 说明 markdown 路径（可选）
+- `--evidence-function`：优先补证的关键函数名，可重复传入（可选）
 
 ### 9.2 `reverse_agent.py`（根目录入口）
 
@@ -417,6 +430,9 @@ bash src/entrypoints/run_ida_service.sh
 - `--request`：逆向任务描述（必填）
 - `--ida-host/--ida-port`：service 绑定地址
 - `--no-save-on-exit`：退出时关闭数据库不保存
+- `--case-id`：把评测 case 标识透传给 runtime，便于 run_trace / evidence 对齐
+- `--case-spec-path`：把 case 规范文本路径透传给 runtime，收紧目标与验收边界
+- `--evidence-function`：指定优先反编译/补证的函数名，减少短预算下的上下文漂移
 
 ### 9.4 `src/entrypoints/run_ida_service.sh`（纯 Linux 方案）
 
@@ -565,13 +581,9 @@ logs/agent_reports/<session_id>_<timestamp>/
 
 典型文件：
 
+- `run_trace.md`
+- `evidence.md`
 - `agent_final_output.txt`
-- `before_structs.json`
-- `after_structs.json`
-- `struct_diff_summary.json`
-- `struct_definitions_new_or_changed.txt`
-- `acceptance_summary.md`
-- `acceptance_summary.json`
 - `idb_backup.json`
 - `ida_snapshot_before.json`
 - `ida_snapshot_after.json`
@@ -588,26 +600,56 @@ logs/agent_sessions/agent_observability.sqlite3
 - turns
 - messages
 - turn_tools
+- executed_tool_calls
 - session_events
 
+说明：
+
+- `turns` 会记录 `agent_id`、`agent_name`、`parent_agent_id`，主 Agent 与 subagent trace 会汇总到同一个 session
+- `session_events` 用于 watch / triage，`executed_tool_calls` 用于区分“本轮可见工具”和“实际执行的 tool call”
+
+### 13.3 可观测性运行时目录
+
+```text
+logs/observability_runtime/
+```
+
+典型文件：
+
+- `stack.pid`
+- `stack_meta.json`
+- `stack.log`
+
+说明：
+
+- `reverse_agent.py` 默认会先回收旧的受管 observability 实例，再 fresh 启动一份新的 stack
+- 运行时目录只记录受管 observability supervisor 及其前后端子进程，不参与评测产物
+
 ---
 
-## 14. 验收机制（reverse_expert）
+## 14. 证据采集机制（reverse_expert）
 
-脚本会在结束时执行自动验收，典型失败条件：
+脚本会在结束时生成纯文本证据，供 `eval_runner.py` 和 LLM Judge 使用：
 
-- 未产生 `tool_call`
-- 未产生有效 mutation
-- before/after 结构体无变化
-- 运行中断或异常
+- `run_trace.md`
+  - 会话状态
+  - 最近事件
+  - 有效 tool 结果
+  - IDB 备份与快照路径
+- `evidence.md`
+  - Agent 最终输出
+  - 关键函数 before/after 反编译对比
+  - 类型恢复或逻辑分析是否真正进入伪代码
 
-这能避免“只分析不落地”的空跑结果。
+对 `struct_recovery`，评测重点不再是结构体 diff，而是 after 反编译是否真的收敛到更具体的类型与成员访问。
 
 ---
 
-## 15. 可观测性 UI（可选）
+## 15. 可观测性 UI
 
-一键启动前后端：
+默认情况下，`reverse_agent.py` 会在启动逆向主流程前自动拉起 observability stack，无需手工先执行 UI 启动脚本。
+
+如需单独调试前后端，仍可手工启动：
 
 ```bash
 ./start_observability.sh
@@ -618,8 +660,29 @@ logs/agent_sessions/agent_observability.sqlite3
 - 前端：`http://127.0.0.1:5173`
 - 后端：`http://127.0.0.1:8765`
 
+运行时元信息目录：
+
+- `logs/observability_runtime/stack.pid`
+- `logs/observability_runtime/stack_meta.json`
+- `logs/observability_runtime/stack.log`
+
 前端目录：`frontend/observability`  
-后端入口：`src/entrypoints/logs.py`
+启动入口：`src/entrypoints/observability_stack.py`  
+API 入口：`src/entrypoints/observability_api.py`
+
+常用 observability API：
+
+- `GET /api/sessions`
+- `GET /api/turns?session_id=<session_id>`
+- `GET /api/messages?session_id=<session_id>`
+- `GET /api/tools?session_id=<session_id>` 或 `GET /api/executed_tool_calls?session_id=<session_id>`
+- `GET /api/events?session_id=<session_id>&limit=20`
+- `GET /api/sessions/<session_id>/summary`
+
+其中：
+
+- `/api/sessions/<session_id>/summary` 会返回 run 状态、最近进展时间、最新 turn、最新 tool batch、mutation 统计与 stalled 判断
+- `/api/events` 与 `turns.parent_agent_id` 一起使用时，可以直接追踪 subagent 的完整链路
 
 ---
 
@@ -701,6 +764,13 @@ npm install
 npm run dev -- --host 0.0.0.0 --port 5173
 ```
 
+如果是通过 `reverse_agent.py` 自动启动失败，可优先查看：
+
+```bash
+tail -n 120 logs/observability_runtime/stack.log
+cat logs/observability_runtime/stack_meta.json
+```
+
 ---
 
 ## 19. 开发原则（项目约束）
@@ -709,6 +779,83 @@ npm run dev -- --host 0.0.0.0 --port 5173
 - 输入输出以纯文本为主，不依赖 pydantic/json 强结构输出
 - 结构体恢复仅使用 `create_structure` 做落地建模
 - IDAPython 兼容目标固定为 IDA Pro 9.3
+
+---
+
+## 20. 整系统评测
+
+整系统评测统一入口：
+
+- `src/entrypoints/eval_runner.py`
+- `src/entrypoints/dev_run_watch.py`
+- `src/evaluation/ground_truth.py`
+- `src/evaluation/cases.py`
+
+常用命令：
+
+```bash
+cd /mnt/d/reverse/agentic_ida_pro
+export PYTHONPATH=src
+
+# 发现 suites / cases
+/mnt/d/reverse/agentic_ida_pro/.venv/bin/python -u src/entrypoints/eval_runner.py --list-suites
+/mnt/d/reverse/agentic_ida_pro/.venv/bin/python -u src/entrypoints/eval_runner.py --list-cases
+/mnt/d/reverse/agentic_ida_pro/.venv/bin/python -u src/entrypoints/eval_runner.py --case-info struct_c_alias_mesh
+
+# 执行单 case
+/mnt/d/reverse/agentic_ida_pro/.venv/bin/python -u src/entrypoints/eval_runner.py --case struct_c_alias_mesh
+
+# 查询状态 / 停止 / 重新 judge
+/mnt/d/reverse/agentic_ida_pro/.venv/bin/python -u src/entrypoints/eval_runner.py --status logs/eval_runs/<run_id>
+/mnt/d/reverse/agentic_ida_pro/.venv/bin/python -u src/entrypoints/eval_runner.py --stop logs/eval_runs/<run_id>
+/mnt/d/reverse/agentic_ida_pro/.venv/bin/python -u src/entrypoints/eval_runner.py --judge-only logs/eval_runs/<run_id>
+```
+
+说明：
+
+- `eval_runner.py` 只负责单 case 执行原语；多 case / suite 编排应由 coding agent 或 dev skill 控制，而不是在 runner 内部写循环
+- 评测执行时会把 `case_id`、`case_spec_path`、`evidence_function` 透传给 runtime，收紧短预算 case 的上下文与补证目标
+
+主要产物目录：
+
+- `logs/eval_runs/<run_id>/status.md`
+- `logs/eval_runs/<run_id>/<case_id>/run_trace.md`
+- `logs/eval_runs/<run_id>/<case_id>/evidence.md`
+- `logs/eval_runs/<run_id>/<case_id>/verdict.md`
+
+运行控制文件会放到隐藏目录：
+
+- `logs/eval_runs/<run_id>/.eval_state/`
+
+---
+
+## 21. 项目级 Skills
+
+项目 skills 分为两类：
+
+### 系统知识类（逆向分析运行时加载）
+
+维护在 `src/skills/`，通过软链接暴露到 `.agents/skills/`：
+
+- `function_analysis` — 函数分析
+- `string_decrypt` — 字符串解密
+- `struct_recovery` — 结构体恢复
+
+### 开发调试类（给 coding agent 开发/测试/评测用）
+
+维护在 `dev_skills/`，目录内直接使用 `SKILL.md`，并通过软链接同步到 `.claude/skills/` 与 `.codex/skills/`：
+
+- `run-full-system-eval` — 整系统评测编排
+- `live-trace-triage` — 运行中排障
+- `judge-reverse-quality` — 评判恢复质量
+- `author-regression-case` — 沉淀回归 case
+
+刷新链接：
+
+```bash
+cd /mnt/d/reverse/agentic_ida_pro
+bash scripts/link_project_skills.sh
+```
 
 ---
 

@@ -26,6 +26,8 @@ logs/
 .vscode/
 .idea/
 .codebuddy/
+.claude/settings.local.json
+.codex/settings.local.json
 
 # OS files
 .DS_Store
@@ -49,3 +51,6 @@ test_binaries/
 
 reference/
 docs/
+
+# Local ad-hoc doc sync notes should stay out of commits
+reference/docs/*_doc_sync.md
